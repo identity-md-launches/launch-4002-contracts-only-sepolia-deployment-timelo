@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {TimeLockMerkleDropH12} from "src/TimeLockMerkleDropH12.sol";
+import {H12Tree} from "./H12Tree.sol";
 import {H12RecordingReceiver, H12RejectingReceiver} from "./H12Receivers.sol";
 
 /// @dev All expected state is derived from submitted actions, not from the vault's getters.
@@ -11,7 +12,6 @@ import {H12RecordingReceiver, H12RejectingReceiver} from "./H12Receivers.sol";
 contract H12Handler is Test {
     uint256 public constant OPEN = 1_798_693_200;
     uint256 public constant CLOSE = 1_798_779_600;
-    bytes32 public constant ROOT = 0x5d8f7097e33001feaf93a78fb4b128e1ef8ae1e1dbe6a888103edf38e09b4394;
     address public constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
     struct ExpectedRecord {
@@ -32,6 +32,7 @@ contract H12Handler is Test {
     uint256 public swept;
     uint256 public successfulClaims;
     uint256 public rejectedClaims;
+    uint256 public rejectedProofs;
     uint256 public successfulSweeps;
     uint256 public rejectedSweeps;
     uint256 public lastTimestamp;
@@ -81,19 +82,39 @@ contract H12Handler is Test {
         _check(actor.balance == actorBefore, "donor balance");
     }
 
-    function claim(uint8 slotSeed, uint8 actorSeed) external {
-        _claim(bound(slotSeed, 0, indices.length - 1), actorSeed, ROOT, new bytes32[](0), true);
+    function claim(uint8 slotSeed, uint8 actorSeed, uint8 leafSeed) external {
+        uint256 i = bound(leafSeed, 0, H12Tree.LEAVES - 1);
+        _claim(bound(slotSeed, 0, indices.length - 1), actorSeed, H12Tree.leaf(i), H12Tree.proof(i), true);
     }
 
-    function invalidClaim(uint8 slotSeed, uint8 actorSeed, bytes32 leaf, bool useSibling) external {
-        bytes32[] memory proof;
-        if (useSibling) {
-            leaf = ROOT;
-            proof = new bytes32[](1);
-            proof[0] = bytes32(0);
-        } else {
-            if (leaf == ROOT) leaf = bytes32(uint256(leaf) ^ 1);
+    /// @dev Each mode spoils a genuine (leaf, proof) pair in one way.
+    function invalidClaim(uint8 slotSeed, uint8 actorSeed, uint8 modeSeed, bytes32 noise) external {
+        uint256 mode = bound(modeSeed, 0, 5);
+        bytes32 leaf = H12Tree.leaf(0);
+        bytes32[] memory proof = H12Tree.proof(0);
+        if (mode == 0) {
+            // Public root, no siblings: verifies in the view, must not claim.
+            leaf = H12Tree.root();
             proof = new bytes32[](0);
+        } else if (mode == 1) {
+            // Unknown leaf.
+            leaf = noise == leaf ? bytes32(0) : noise;
+        } else if (mode == 2) {
+            // Truncated.
+            proof = new bytes32[](1);
+            proof[0] = H12Tree.leaf(1);
+        } else if (mode == 3) {
+            // Extended.
+            proof = new bytes32[](3);
+            proof[0] = H12Tree.leaf(1);
+            proof[1] = H12Tree.leaf(2);
+            proof[2] = noise;
+        } else if (mode == 4) {
+            // Siblings in the wrong order.
+            (proof[0], proof[1]) = (proof[1], proof[0]);
+        } else {
+            // Another leaf's proof.
+            proof = H12Tree.proof(2);
         }
         _claim(bound(slotSeed, 0, indices.length - 1), actorSeed, leaf, proof, false);
     }
@@ -163,6 +184,7 @@ contract H12Handler is Test {
             _checkClaimLog(logs, indices[slot], actor, leaf);
         } else {
             ++rejectedClaims;
+            if (error == TimeLockMerkleDropH12.InvalidProof.selector) ++rejectedProofs;
         }
     }
 

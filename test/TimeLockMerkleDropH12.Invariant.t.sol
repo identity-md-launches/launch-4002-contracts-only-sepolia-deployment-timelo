@@ -4,28 +4,30 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH12} from "src/TimeLockMerkleDropH12.sol";
 import {H12Handler} from "./helpers/H12Handler.sol";
+import {H12Tree} from "./helpers/H12Tree.sol";
 
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 64
 contract TimeLockMerkleDropH12InvariantTest is Test {
     uint256 private constant OPEN = 1_798_693_200;
     uint256 private constant CLOSE = 1_798_779_600;
-    bytes32 private constant ROOT = 0x5d8f7097e33001feaf93a78fb4b128e1ef8ae1e1dbe6a888103edf38e09b4394;
     address private constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
+    /// @dev The shipped runtime with only the root replaced (see H12Tree): no leaf of the shipped tree
+    /// is known, and against that root every claim in a sequence would fail.
     TimeLockMerkleDropH12 private drop;
     H12Handler private handler;
 
     function setUp() public {
         vm.warp(OPEN - 1);
-        drop = new TimeLockMerkleDropH12();
+        drop = H12Tree.deploy();
         handler = new H12Handler(drop);
         // Every sequence begins with funds and a record, so conservation and record persistence
         // are exercised even when the first randomized time change jumps straight to expiry.
         handler.donate(0, 1 ether);
-        handler.claim(0, 0); // Closed window: must fail without consuming index zero.
+        handler.claim(0, 0, 0); // Closed window: must fail without consuming index zero.
         handler.advanceTime(1, 0);
-        handler.claim(0, 0);
+        handler.claim(0, 0, 0);
 
         bytes4[] memory selectors = new bytes4[](8);
         selectors[0] = H12Handler.donate.selector;
@@ -87,14 +89,16 @@ contract TimeLockMerkleDropH12InvariantTest is Test {
         assertEq(drop.UNLOCK_AT(), OPEN);
         assertEq(drop.EXPIRES_AT(), CLOSE);
         assertEq(drop.EXPIRES_AT() - drop.UNLOCK_AT(), 1 days);
-        assertEq(drop.MERKLE_ROOT(), ROOT);
+        assertEq(drop.MERKLE_ROOT(), H12Tree.root());
         assertEq(drop.symbol(), "TLMD12");
         assertEq(drop.totalSupply(), 0);
         assertEq(drop.isWindowOpen(), block.timestamp >= OPEN && block.timestamp < CLOSE);
         assertEq(block.timestamp, handler.lastTimestamp());
         if (handler.expired()) assertFalse(drop.isWindowOpen());
-        assertTrue(drop.verifyLeaf(ROOT, new bytes32[](0)));
-        assertFalse(drop.verifyLeaf(bytes32(0), new bytes32[](0)));
+        for (uint256 i; i < H12Tree.LEAVES; ++i) {
+            assertTrue(drop.verifyLeaf(H12Tree.leaf(i), H12Tree.proof(i)));
+            assertFalse(drop.verifyLeaf(bytes32(0), H12Tree.proof(i)));
+        }
     }
 
     /// @dev Every random sequence must still allow the owner to recover all ETH at expiry.
@@ -112,10 +116,13 @@ contract TimeLockMerkleDropH12InvariantTest is Test {
     function testHandlerTraversesEveryPhaseAndRecoversAfterRejectedSweeps() public {
         assertEq(handler.successfulClaims(), 1);
         assertEq(handler.rejectedClaims(), 1);
-        handler.invalidClaim(1, 1, bytes32(0), false);
-        handler.claim(1, 1);
-        handler.claim(1, 2);
-        handler.invalidClaim(2, 2, ROOT, true);
+        for (uint8 mode; mode < 6; ++mode) {
+            handler.invalidClaim(1, 1, mode, bytes32(uint256(mode)));
+        }
+        assertEq(handler.rejectedProofs(), 6);
+        handler.claim(1, 1, 1);
+        handler.claim(1, 2, 2);
+        assertEq(handler.rejectedProofs(), 6, "a duplicate must not be reported as a bad proof");
         handler.ownerSweep(false);
         handler.unauthorizedSweep(2, true);
         handler.invalidRecipientSweep(false);
@@ -124,10 +131,10 @@ contract TimeLockMerkleDropH12InvariantTest is Test {
         invariant_bitmapAndRecordsMatchTheFirstSuccessfulClaim();
 
         handler.advanceTime(3, 0);
-        handler.claim(17, 2);
+        handler.claim(17, 2, 2);
         assertEq(handler.successfulClaims(), 3);
         handler.advanceTime(4, 0);
-        handler.claim(2, 2);
+        handler.claim(2, 2, 0);
         handler.unauthorizedSweep(1, false);
         handler.invalidRecipientSweep(true);
         handler.rejectingSweep();
@@ -140,7 +147,7 @@ contract TimeLockMerkleDropH12InvariantTest is Test {
         assertEq(handler.recipient().balance, 1);
         assertEq(handler.successfulSweeps(), 3);
         assertEq(handler.rejectedSweeps(), 7);
-        assertEq(handler.rejectedClaims(), 5);
+        assertEq(handler.rejectedClaims(), 9);
         afterInvariant();
     }
 }

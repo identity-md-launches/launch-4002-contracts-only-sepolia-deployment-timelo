@@ -27,7 +27,11 @@ and closing boundary tests with:
 - The supplied `WalletGas` helper, copied intact, for funded and empty sweeps,
   a recipient that writes storage, recovery after a failed transfer, and claims
   in empty and partially occupied bitmap words.
-- Compatibility of arbitrary proof inputs with the specified OpenZeppelin API.
+- Accepted claims with real sibling proofs: every leaf of an uneven three-leaf tree
+  (one and two siblings), and fuzzed paths of 1 to 8 siblings at any second of the window.
+- Rejection of corrupted, truncated, extended, reordered, and mismatched proofs, and of
+  the public root with an empty proof.
+- Agreement of arbitrary proof inputs against the shipped root with OpenZeppelin.
 
 The added stateless fuzz tests use 1,000 runs under the default profile.
 
@@ -54,11 +58,18 @@ failure marker, checked by an invariant, rather than reverting and allowing an
 invariant runner to discard them. A deterministic handler test reaches every
 phase and both successful and rejected operations.
 
-## Proof fixture limitation
+## Proof fixtures
 
-The brief supplies the immutable root but no original tree or nonempty valid
-proof. Positive claims therefore use the specified raw verifier's identity case:
-`leaf = MERKLE_ROOT` with an empty proof. These tests establish submission-record
-semantics, not recipient eligibility or a binding between the leaf, index, and
-caller. Nonempty proof inputs are checked against OpenZeppelin without changing
-the deployed root or mocking verification.
+The brief supplies the immutable root but no leaf of the original tree, so no
+successful claim can be shown against the shipped deployment. `helpers/H12Tree.sol`
+runs the real constructor and then replaces only the 32-byte root in the resulting
+runtime (`vm.etch`) with the root of a tree built in the test. Every successful claim
+in the adversarial and invariant suites uses such a copy and a nonempty proof. Pair
+hashing in the helper is written out independently of the library under test.
+`testMirrorIsTheShippedRuntimeWithOnlyTheRootReplaced` in the unit suite compares the
+same kind of copy with the shipped runtime byte by byte.
+
+Constants, deployment, and most sweep tests use the unmodified deployment. The
+organizer should still check a real (leaf, proof) pair against the shipped root.
+These tests show submission-record semantics, not recipient eligibility: the proof
+binds neither the index nor the caller.

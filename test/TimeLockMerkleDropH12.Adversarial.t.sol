@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {TimeLockMerkleDropH12} from "src/TimeLockMerkleDropH12.sol";
+import {H12Tree} from "./helpers/H12Tree.sol";
 import {WalletGas} from "./helpers/WalletGas.sol";
 import {
     H12RecordingReceiver,
@@ -20,7 +21,10 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
     bytes32 private constant ROOT = 0x5d8f7097e33001feaf93a78fb4b128e1ef8ae1e1dbe6a888103edf38e09b4394;
     address private constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
+    /// @dev The shipped deployment. No leaf of its tree is known, so it can never accept a claim here.
     TimeLockMerkleDropH12 private drop;
+    /// @dev The same runtime with only the root replaced, so claims succeed with real sibling proofs.
+    TimeLockMerkleDropH12 private mirror;
     address private alice;
     address payable private recipient;
 
@@ -28,6 +32,7 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
         vm.chainId(11_155_111);
         vm.warp(OPEN - 1);
         drop = new TimeLockMerkleDropH12();
+        mirror = H12Tree.deploy();
         alice = makeAddr("H12 claimant");
         recipient = payable(makeAddr("H12 sweep recipient"));
     }
@@ -49,25 +54,27 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
 
     function testFuzzEveryPreUnlockTimeRejectsAndPreservesState(uint256 timestamp, uint256 index) public {
         vm.warp(bound(timestamp, 0, OPEN - 1));
+        uint256 i = index % H12Tree.LEAVES;
+        assertTrue(mirror.verifyLeaf(H12Tree.leaf(i), H12Tree.proof(i)));
         vm.prank(alice);
         vm.expectRevert(TimeLockMerkleDropH12.NotYetUnlocked.selector);
-        drop.claim(index, ROOT, new bytes32[](0));
+        mirror.claim(index, H12Tree.leaf(i), H12Tree.proof(i));
         _assertUnused(index);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(mirror.isWindowOpen());
     }
 
     function testFuzzEveryExpiredTimeRejectsWithoutTruncatingTimestamp(uint256 timestamp, uint256 index) public {
         vm.warp(OPEN);
         vm.prank(alice);
-        drop.claim(index, ROOT, new bytes32[](0));
+        mirror.claim(index, H12Tree.leaf(0), H12Tree.proof(0));
         vm.warp(bound(timestamp, CLOSE, type(uint256).max));
         vm.expectRevert(TimeLockMerkleDropH12.DropExpired.selector);
-        drop.claim(index, bytes32(0), new bytes32[](0));
+        mirror.claim(index, bytes32(0), new bytes32[](0));
         vm.expectRevert(TimeLockMerkleDropH12.DropExpired.selector);
-        drop.claim(index ^ 1, ROOT, new bytes32[](0));
-        _assertRecord(index, alice, OPEN);
+        mirror.claim(index ^ 1, H12Tree.leaf(2), H12Tree.proof(2));
+        _assertRecord(index, alice, H12Tree.leaf(0), OPEN);
         _assertUnused(index ^ 1);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(mirror.isWindowOpen());
     }
 
     function testZeroTimestampDeploymentAndClosedWindow() public {
@@ -75,7 +82,7 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
         TimeLockMerkleDropH12 deployed = new TimeLockMerkleDropH12();
         assertFalse(deployed.isWindowOpen());
         vm.expectRevert(TimeLockMerkleDropH12.NotYetUnlocked.selector);
-        deployed.claim(0, ROOT, new bytes32[](0));
+        deployed.claim(0, H12Tree.leaf(0), H12Tree.proof(0));
     }
 
     function testFullBitmapWordDoesNotAlterAdjacentWords() public {
@@ -93,13 +100,13 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
 
     function testContractClaimantIsImmediateSenderAndReceivesNoPayout() public {
         H12Relay relay = new H12Relay();
-        _fund(1 ether);
+        vm.deal(address(mirror), 1 ether);
         vm.warp(OPEN);
         vm.prank(alice, alice);
-        relay.claim(drop, 0, ROOT);
-        _assertRecord(0, address(relay), OPEN);
+        relay.claim(mirror, 0, H12Tree.leaf(2), H12Tree.proof(2));
+        _assertRecord(0, address(relay), H12Tree.leaf(2), OPEN);
         assertEq(address(relay).balance, 0);
-        assertEq(address(drop).balance, 1 ether);
+        assertEq(address(mirror).balance, 1 ether);
     }
 
     function testOwnerOriginDoesNotAuthorizeIntermediateContract() public {
@@ -210,7 +217,9 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
         assertEq(callback.nestedSweepError(), ReentrancyGuard.ReentrancyGuardReentrantCall.selector);
         assertFalse(callback.nestedClaimSucceeded());
         assertEq(callback.nestedClaimError(), TimeLockMerkleDropH12.DropExpired.selector);
-        _assertUnused(513);
+        assertFalse(drop.isClaimed(513));
+        (address claimant,,) = drop.claimRecord(513);
+        assertEq(claimant, address(0));
         assertEq(address(drop).balance, 0);
         assertEq(OWNER.balance, 1 ether);
 
@@ -271,46 +280,112 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
         for (uint256 i; i < calls.length; ++i) {
             (bool ok,) = address(drop).call(calls[i]);
             assertFalse(ok);
+            (ok,) = address(mirror).call(calls[i]);
+            assertFalse(ok);
         }
         vm.stopPrank();
         assertEq(drop.owner(), OWNER);
         assertEq(drop.MERKLE_ROOT(), ROOT);
         assertEq(drop.totalSupply(), 0);
         assertTrue(drop.isWindowOpen());
+        // None of the probes paused claiming.
         vm.prank(alice);
-        drop.claim(0, ROOT, new bytes32[](0));
-        _assertRecord(0, alice, OPEN);
+        mirror.claim(0, H12Tree.leaf(0), H12Tree.proof(0));
+        _assertRecord(0, alice, H12Tree.leaf(0), OPEN);
     }
 
-    function testFuzzProofVerifierAgreesWithOpenZeppelin(bytes32 leaf, bytes32[] memory proof) public {
-        // The fixed tree's original siblings are not supplied. This checks arbitrary input
-        // compatibility with the required library; it does not invent a different root.
-        bool expected = MerkleProof.verify(proof, ROOT, leaf);
-        assertEq(drop.verifyLeaf(leaf, proof), expected);
+    /// @dev Folds an arbitrary path to a root computed here, so the expected answer is known to be
+    /// "accepted" without asking the library. Depth 1 to 8, at any second of the window.
+    function testFuzzRealProofOfAnyDepthIsAcceptedAndItsCorruptionsAreNot(
+        bytes32 leaf,
+        bytes32[8] memory path,
+        uint256 depth,
+        uint256 index,
+        uint256 timestamp,
+        uint256 corrupt
+    ) public {
+        depth = bound(depth, 1, 8);
+        bytes32[] memory proof = new bytes32[](depth);
+        bytes32 node = leaf;
+        for (uint256 i; i < depth; ++i) {
+            proof[i] = path[i];
+            node = H12Tree.hashPair(node, path[i]);
+        }
+        mirror = H12Tree.deployWithRoot(node);
+        timestamp = bound(timestamp, OPEN, CLOSE - 1);
+        vm.warp(timestamp);
+
+        // Damage one sibling, drop the last one, append one, then change the leaf.
+        uint256 at = bound(corrupt, 0, depth - 1);
+        proof[at] = ~proof[at];
+        _assertProofRejected(index, leaf, proof);
+        proof[at] = ~proof[at];
+        bytes32[] memory other = new bytes32[](depth - 1);
+        for (uint256 i; i < other.length; ++i) {
+            other[i] = proof[i];
+        }
+        _assertProofRejected(index, leaf, other);
+        other = new bytes32[](depth + 1);
+        for (uint256 i; i < depth; ++i) {
+            other[i] = proof[i];
+        }
+        _assertProofRejected(index, leaf, other);
+        _assertProofRejected(index, ~leaf, proof);
+
+        assertTrue(mirror.verifyLeaf(leaf, proof));
+        vm.prank(alice);
+        mirror.claim(index, leaf, proof);
+        _assertRecord(index, alice, leaf, timestamp);
+        assertFalse(drop.verifyLeaf(leaf, proof));
+    }
+
+    /// @dev Swapped siblings, swapped leaf and root, and the two vectors a zero-length proof offers.
+    function testSiblingOrderAndArgumentOrderMatter() public {
         vm.warp(OPEN);
-        if (!expected) vm.expectRevert(TimeLockMerkleDropH12.InvalidProof.selector);
-        drop.claim(0, leaf, proof);
-        if (!expected) {
-            _assertUnused(0);
-        } else {
-            assertTrue(drop.isClaimed(0));
-            (address claimant, bytes32 savedLeaf, uint64 at) = drop.claimRecord(0);
-            assertEq(claimant, address(this));
-            assertEq(savedLeaf, leaf);
-            assertEq(at, OPEN);
+        bytes32[] memory proof = H12Tree.proof(0);
+        (proof[0], proof[1]) = (proof[1], proof[0]);
+        _assertProofRejected(0, H12Tree.leaf(0), proof);
+        _assertProofRejected(0, H12Tree.root(), H12Tree.proof(0));
+        _assertProofRejected(0, H12Tree.leaf(0), H12Tree.proof(2));
+        _assertProofRejected(0, H12Tree.leaf(0), new bytes32[](0));
+
+        // The root matches itself in the view, and claim still refuses it.
+        assertTrue(mirror.verifyLeaf(H12Tree.root(), new bytes32[](0)));
+        vm.expectRevert(TimeLockMerkleDropH12.InvalidProof.selector);
+        mirror.claim(0, H12Tree.root(), new bytes32[](0));
+        _assertUnused(0);
+
+        for (uint256 i; i < H12Tree.LEAVES; ++i) {
+            assertTrue(mirror.verifyLeaf(H12Tree.leaf(i), H12Tree.proof(i)));
+            vm.prank(alice);
+            mirror.claim(i, H12Tree.leaf(i), H12Tree.proof(i));
+            _assertRecord(i, alice, H12Tree.leaf(i), OPEN);
         }
     }
 
-    function testVerifyLeafIgnoresTimeAndClaimHistory() public {
-        bytes32[] memory proof = new bytes32[](0);
-        assertTrue(drop.verifyLeaf(ROOT, proof));
+    /// @dev Arbitrary input against the shipped root. Every generated proof is expected to fail; the
+    /// accepting side is covered by the patched-root tests above.
+    function testFuzzShippedRootAgreesWithOpenZeppelin(bytes32 leaf, bytes32[] memory proof) public {
+        bool expected = MerkleProof.verify(proof, ROOT, leaf);
+        assertEq(drop.verifyLeaf(leaf, proof), expected);
         vm.warp(OPEN);
-        drop.claim(0, ROOT, proof);
-        assertTrue(drop.verifyLeaf(ROOT, proof));
+        bool accepted = expected && proof.length != 0;
+        if (!accepted) vm.expectRevert(TimeLockMerkleDropH12.InvalidProof.selector);
+        drop.claim(0, leaf, proof);
+        assertEq(drop.isClaimed(0), accepted);
+    }
+
+    function testVerifyLeafIgnoresTimeAndClaimHistory() public {
+        bytes32 leaf = H12Tree.leaf(1);
+        bytes32[] memory proof = H12Tree.proof(1);
+        assertTrue(mirror.verifyLeaf(leaf, proof));
+        vm.warp(OPEN);
+        mirror.claim(0, leaf, proof);
+        assertTrue(mirror.verifyLeaf(leaf, proof));
         vm.warp(CLOSE);
-        assertTrue(drop.verifyLeaf(ROOT, proof));
-        assertFalse(drop.verifyLeaf(bytes32(0), proof));
-        _assertRecord(0, address(this), OPEN);
+        assertTrue(mirror.verifyLeaf(leaf, proof));
+        assertFalse(mirror.verifyLeaf(bytes32(0), proof));
+        _assertRecord(0, address(this), leaf, OPEN);
     }
 
     function testWalletGasSweepToPlainRecipient() public {
@@ -347,11 +422,12 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
 
     function testWalletGasClaimInEmptyAndOccupiedBitmapWord() public {
         vm.warp(OPEN);
-        assertSameAtWalletGas(alice, address(drop), abi.encodeCall(drop.claim, (255, ROOT, new bytes32[](0))));
-        assertFalse(drop.isClaimed(255));
-        drop.claim(254, ROOT, new bytes32[](0));
-        assertSameAtWalletGas(alice, address(drop), abi.encodeCall(drop.claim, (255, ROOT, new bytes32[](0))));
-        _assertRecord(254, address(this), OPEN);
+        bytes memory data = abi.encodeCall(mirror.claim, (255, H12Tree.leaf(0), H12Tree.proof(0)));
+        assertSameAtWalletGas(alice, address(mirror), data);
+        assertFalse(mirror.isClaimed(255));
+        mirror.claim(254, H12Tree.leaf(2), H12Tree.proof(2));
+        assertSameAtWalletGas(alice, address(mirror), data);
+        _assertRecord(254, address(this), H12Tree.leaf(2), OPEN);
         _assertUnused(255);
     }
 
@@ -360,30 +436,43 @@ contract TimeLockMerkleDropH12AdversarialTest is WalletGas {
         for (uint256 i; i < 256; ++i) {
             // Odd multiplier permutes all 256 bits, instead of setting them in order.
             uint256 index = base + ((i * 73) % 256);
+            uint256 member = index % H12Tree.LEAVES;
             _assertUnused(index);
             vm.prank(alice);
-            drop.claim(index, ROOT, new bytes32[](0));
+            mirror.claim(index, H12Tree.leaf(member), H12Tree.proof(member));
         }
         for (uint256 i; i < 256; ++i) {
-            _assertRecord(base + i, alice, OPEN);
+            uint256 member = (base + i) % H12Tree.LEAVES;
+            _assertRecord(base + i, alice, H12Tree.leaf(member), OPEN);
             vm.expectRevert(TimeLockMerkleDropH12.AlreadyClaimed.selector);
-            drop.claim(base + i, ROOT, new bytes32[](0));
+            mirror.claim(base + i, H12Tree.leaf(member), H12Tree.proof(member));
         }
     }
 
+    function _assertProofRejected(uint256 index, bytes32 leaf, bytes32[] memory proof) private {
+        assertFalse(mirror.verifyLeaf(leaf, proof));
+        vm.expectRevert(TimeLockMerkleDropH12.InvalidProof.selector);
+        mirror.claim(index, leaf, proof);
+        _assertUnused(index);
+    }
+
+    /// @dev The patched copy is the only deployment that can hold a record in this suite.
     function _assertUnused(uint256 index) private view {
-        assertFalse(drop.isClaimed(index));
-        (address claimant, bytes32 leaf, uint64 at) = drop.claimRecord(index);
+        assertFalse(mirror.isClaimed(index));
+        (address claimant, bytes32 leaf, uint64 at) = mirror.claimRecord(index);
         assertEq(claimant, address(0));
         assertEq(leaf, bytes32(0));
         assertEq(at, 0);
     }
 
-    function _assertRecord(uint256 index, address expectedClaimant, uint256 expectedAt) private view {
-        assertTrue(drop.isClaimed(index));
-        (address claimant, bytes32 leaf, uint64 at) = drop.claimRecord(index);
+    function _assertRecord(uint256 index, address expectedClaimant, bytes32 expectedLeaf, uint256 expectedAt)
+        private
+        view
+    {
+        assertTrue(mirror.isClaimed(index));
+        (address claimant, bytes32 leaf, uint64 at) = mirror.claimRecord(index);
         assertEq(claimant, expectedClaimant);
-        assertEq(leaf, ROOT);
+        assertEq(leaf, expectedLeaf);
         assertEq(at, expectedAt);
     }
 

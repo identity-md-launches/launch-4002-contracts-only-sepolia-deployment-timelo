@@ -44,8 +44,8 @@ contract H12RefundingReceiver {
 }
 
 contract H12Relay {
-    function claim(TimeLockMerkleDropH12 drop, uint256 index, bytes32 leaf) external {
-        drop.claim(index, leaf, new bytes32[](0));
+    function claim(TimeLockMerkleDropH12 drop, uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
+        drop.claim(index, leaf, proof);
     }
 
     function sweep(TimeLockMerkleDropH12 drop, address payable to) external {
