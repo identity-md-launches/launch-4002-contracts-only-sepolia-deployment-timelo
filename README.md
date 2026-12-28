@@ -7,9 +7,18 @@ This vault records the first successful claim for each index. Claims cost no pro
 
 ## Eligibility limit
 
-**Anyone can claim any unused index while the window is open.** The specified proof check takes a caller-supplied `bytes32` leaf and checks whether folding the supplied siblings into it yields the public root. An empty proof leaves the input unchanged, so `verifyLeaf(MERKLE_ROOT, [])` succeeds. The tests exercise this case against the fixed root.
+**A claim needs a leaf and at least one sibling hash from the organizer's tree. It is not tied to an index or a caller.** The specified proof check takes a caller-supplied `bytes32` leaf and checks whether folding the supplied siblings into it yields the public root.
 
-The contract never derives a leaf from the caller or index. A proof can be reused for other indices, and a copied submission can get there first. Treat the record as evidence of submission only. Anyone assigning gifts or other benefits should check eligibility independently. The owner cannot correct or delete records.
+`claim` rejects an empty proof with `InvalidProof()`. With no siblings the only leaf that verifies is `MERKLE_ROOT` itself, a published constant, so accepting it would let anyone take any index without holding any part of the tree. `verifyLeaf` is unchanged and still returns `true` for `(MERKLE_ROOT, [])`. Do not use that result as a sign that a claim will succeed.
+
+Consequence for the organizer: **the hour-12 tree must have at least two leaves.** If the tree were a single leaf equal to the root, no claim could ever succeed. The brief gives only the root, so this must be confirmed before deployment.
+
+Two limits remain, because the brief does not define how a leaf is encoded and the contract therefore cannot derive one from the index and caller:
+
+- Once a real `(leaf, proof)` pair is visible in a pending or mined transaction, anyone can submit it for the same index first or reuse it for any other unused index.
+- An interior node of the tree, submitted with the rest of its path, verifies like a leaf.
+
+Claimed state is keyed by index alone, and the owner cannot correct or delete records. Treat a record as evidence that the submitter held a valid path, not that the submitter was the intended recipient. Anyone assigning gifts or other benefits should check eligibility independently. Closing these two limits needs the organizer's leaf encoding and is a change of scope for the requester to decide.
 
 ## Deployment
 
@@ -29,7 +38,7 @@ The launch operator should confirm the owner, root and dates before deployment. 
 
 ## Claims
 
-The organizer supplies the index, leaf and any sibling hashes in order from leaf to root. `verifyLeaf(leaf, proof)` uses OpenZeppelin `MerkleProof.verify` with sorted Keccak-256 pairs. It works at any time and performs no additional leaf hashing. The brief supplied only the root, so the organizer should verify a real nonempty proof from the original tree before publishing it.
+The organizer supplies the index, leaf and any sibling hashes in order from leaf to root. `verifyLeaf(leaf, proof)` uses OpenZeppelin `MerkleProof.verify` with sorted Keccak-256 pairs. It works at any time and performs no additional leaf hashing. The brief supplied only the root, so the organizer should verify a real nonempty proof from the original tree before publishing it. `claim` requires at least one sibling.
 
 Call `claim(index, leaf, proof)` with zero ETH. The inclusion block's timestamp determines whether the claim falls inside the 86,400-second window. The contract checks these conditions in order.
 
@@ -38,7 +47,7 @@ Call `claim(index, leaf, proof)` with zero ETH. The inclusion block's timestamp 
 | Before opening | `NotYetUnlocked()` |
 | At or after expiry | `DropExpired()` |
 | Index already used | `AlreadyClaimed()` |
-| Proof fails | `InvalidProof()` |
+| Proof is empty or fails | `InvalidProof()` |
 
 On success the vault sets one bit in a 256-index bitmap word, saves the record, and emits `DropClaimed(dropHour, index, claimant, leaf, claimedAt)`. The first three fields are indexed. The claimant is the immediate caller, including a relayer if one submits the transaction. Use `isWindowOpen()` and `isClaimed(index)` to check current state. `claimRecord(index)` returns the claimant, leaf and Unix timestamp as a `uint64`. Unused indices return all zeros.
 
@@ -60,6 +69,10 @@ FOUNDRY_PROFILE=solc024 forge build
 FOUNDRY_PROFILE=solc024 FOUNDRY_FUZZ_SEED=0xe63f928c131bcd283f7002d99c9c14ef26b99cae7ee963b86a7fd0a453771145 forge test
 ```
 
-The source targets Solidity `^0.8.24`. The `solc024` profile pins 0.8.24. The default profile pins 0.8.26 for the launch checks, which require that exact version. Both target Shanghai with 200 optimizer runs, the Yul optimizer disabled, and no CBOR metadata. The builds have the same ABI and 2,518-byte runtime with Keccak-256 hash `0x5673efb9905d95ae568baf1e5bd1f632dc0c0c1a664eff293d9fda2e7740fd83`. Their creation code differs. Use the same artifact for CREATE2 address prediction and deployment.
+The source targets Solidity `^0.8.24`. The `solc024` profile pins 0.8.24. The default profile pins 0.8.26 for the launch checks, which require that exact version. Both target Shanghai with 200 optimizer runs, the Yul optimizer disabled, and no CBOR metadata. The builds have the same ABI and 2,529-byte runtime with Keccak-256 hash `0x5629710f7a15d6ee114c557713525fdc878bc8506ece9ee64af1490bf99bbd42`. Their creation code differs. Use the same artifact for CREATE2 address prediction and deployment.
 
-The Foundry suite covers construction before, during and after the window, exact time boundaries, revert priority, event data, bitmap isolation, ETH conservation, failed transfers and reentry by an authorized receiver. Independent review is still needed before release.
+The Foundry suite covers construction before, during and after the window, exact time boundaries, revert priority, event data, bitmap isolation, ETH conservation, failed transfers and reentry by an authorized receiver.
+
+No leaf of the real tree is known to this repository, so no successful claim can be shown against the shipped root. The tests check the shipped deployment for everything that needs no valid proof: constants, time gates, rejection of `(MERKLE_ROOT, [])` and of arbitrary fuzzed proofs, and the sweep. Successful claims run against a copy of the same compiled runtime in which only the 32-byte root is replaced (`vm.etch`) by the root of a four-leaf test tree. One test compares the two runtimes byte by byte to confirm that nothing else differs. The two remaining limits above are pinned by tests named `testKnownLimit…`.
+
+Independent review is still needed before release.

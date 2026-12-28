@@ -8,6 +8,7 @@ import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
 /// @title Secret Santa Hour 12 — Halfway Around the Mirror (180°): The Shutter Holds
 /// @notice Records the first successful submission per index during a fixed 24-hour window.
 /// @dev The supplied leaf is opaque. The proof binds neither the caller nor the index.
+/// A claim needs at least one sibling hash, so the public root alone opens nothing.
 contract TimeLockMerkleDropH12 is ReentrancyGuard {
     using BitMaps for BitMaps.BitMap;
 
@@ -76,11 +77,13 @@ contract TimeLockMerkleDropH12 is ReentrancyGuard {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
 
+    /// @dev An empty proof is rejected: it would verify only for leaf == MERKLE_ROOT, a published constant
+    /// that every caller holds. verifyLeaf itself is unchanged and still reports that case as true.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
         if (isClaimed(index)) revert AlreadyClaimed();
-        if (!verifyLeaf(leaf, proof)) revert InvalidProof();
+        if (proof.length == 0 || !verifyLeaf(leaf, proof)) revert InvalidProof();
 
         // The exclusive upper bound EXPIRES_AT fits in uint64.
         uint64 claimedAt = uint64(block.timestamp);
