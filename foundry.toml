@@ -1,0 +1,22 @@
+[profile.default]
+src = "src"
+test = "test"
+libs = ["lib"]
+remappings = [
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "forge-std/=lib/forge-std/src/",
+]
+# The deployment checks use an exact 0.8.26 pragma.
+solc = "0.8.26"
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 200
+# Keep the deployed runtime reproducible across both pinned compilers.
+optimizer_details = { yul = false }
+bytecode_hash = "none"
+cbor_metadata = false
+
+[profile.solc024]
+solc = "0.8.24"
+out = "out-solc024"
+cache_path = "cache-solc024"
